@@ -58,6 +58,27 @@ def test_find_mumu_manager_prefers_cli_in_uninstall_registry_location(tmp_path: 
     assert discovered == registry_cli
 
 
+def test_find_mumu_manager_prefers_common_install_cli_over_registry_manager(
+    tmp_path: Path,
+) -> None:
+    from automatic_fishing.emulator import find_mumu_manager
+
+    registry_root = tmp_path / "registry-install"
+    _create_executable(registry_root)
+    program_files = tmp_path / "program-files"
+    common_root = program_files / "Netease" / "MuMu Player 12"
+    common_cli = _create_executable(common_root, "mumu-cli.exe")
+
+    discovered = find_mumu_manager(
+        platform="win32",
+        registry_entries=lambda: [("MuMu Player 12", str(registry_root))],
+        environment={"ProgramFiles": str(program_files)},
+        path_lookup=lambda _name: None,
+    )
+
+    assert discovered == common_cli
+
+
 def test_find_mumu_manager_prefers_cli_in_common_windows_location(tmp_path: Path) -> None:
     from automatic_fishing.emulator import find_mumu_manager
 
@@ -79,6 +100,26 @@ def test_find_mumu_manager_prefers_cli_in_common_windows_location(tmp_path: Path
     )
 
     assert discovered == common_cli
+
+
+def test_find_mumu_manager_prefers_path_cli_over_common_install_manager(
+    tmp_path: Path,
+) -> None:
+    from automatic_fishing.emulator import find_mumu_manager
+
+    program_files = tmp_path / "program-files"
+    common_root = program_files / "Netease" / "MuMu Player 12"
+    _create_executable(common_root)
+    path_cli = _create_executable(tmp_path / "portable-tools", "mumu-cli.exe")
+
+    discovered = find_mumu_manager(
+        platform="win32",
+        registry_entries=lambda: [],
+        environment={"ProgramFiles": str(program_files)},
+        path_lookup={"mumu-cli.exe": str(path_cli)}.get,
+    )
+
+    assert discovered == path_cli
 
 
 def test_find_mumu_manager_prefers_cli_on_path(tmp_path: Path) -> None:

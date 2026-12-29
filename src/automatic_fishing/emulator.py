@@ -94,15 +94,14 @@ class EmulatorInfo:
         return bool(self.is_android_started and self.adb_host and self.adb_port)
 
 
-def _find_manager_in_install_root(
+def _find_executable_in_install_root(
     install_root: str | Path,
+    filename: str,
     file_exists: Callable[[Path], bool],
 ) -> Path | None:
-    root = Path(install_root)
-    for filename in _MUMU_EXECUTABLES:
-        candidate = root / "nx_main" / filename
-        if _safe_is_file(candidate, file_exists):
-            return candidate
+    candidate = Path(install_root) / "nx_main" / filename
+    if _safe_is_file(candidate, file_exists):
+        return candidate
     return None
 
 
@@ -258,15 +257,14 @@ def find_mumu_manager(
     except Exception:
         logger.debug("读取 MuMu 卸载注册表项失败", exc_info=True)
         entries = []
+    install_roots: list[str | Path] = []
     for display_name, install_location in entries:
         if "mumu" not in display_name.casefold():
             continue
         location = install_location.strip().strip('"')
         if not location:
             continue
-        manager = _find_manager_in_install_root(location, is_file)
-        if manager is not None:
-            return manager
+        install_roots.append(location)
 
     active_environment = environment if environment is not None else os.environ
     checked_roots: set[str] = set()
@@ -280,12 +278,18 @@ def find_mumu_manager(
             if key in checked_roots:
                 continue
             checked_roots.add(key)
-            manager = _find_manager_in_install_root(root, is_file)
-            if manager is not None:
-                return manager
+            install_roots.append(root)
 
     lookup = path_lookup or shutil.which
     for executable_name in _MUMU_EXECUTABLES:
+        for install_root in install_roots:
+            executable = _find_executable_in_install_root(
+                install_root,
+                executable_name,
+                is_file,
+            )
+            if executable is not None:
+                return executable
         try:
             found = lookup(executable_name)
         except Exception:
