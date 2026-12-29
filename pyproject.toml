@@ -1,6 +1,6 @@
 [project]
 name = "automatic-fishing"
-version = "0.2.1"
+version = "0.3.0"
 description = "Automatic Fishing：非官方可见界面自动化实验项目（MaaFramework + OpenCV + OCR + PySide6）"
 readme = "README.md"
 requires-python = ">=3.11"
