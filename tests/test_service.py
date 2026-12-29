@@ -9,6 +9,14 @@ from conftest import fast_config, make_paths
 
 from automatic_fishing.backend import BackendCancelled
 from automatic_fishing.config import AppConfig
+from automatic_fishing.emulator import (
+    EmulatorCancelled,
+    EmulatorInfo,
+    EmulatorStage,
+    EmulatorStartError,
+    EmulatorTimeoutError,
+    EmulatorUnavailableError,
+)
 from automatic_fishing.models import DeviceInfo, OCRReading, Rect
 from automatic_fishing.service import (
     FishingService,
@@ -61,6 +69,45 @@ class ScriptedBackend:
 
     def clear_stop(self) -> None:
         self.stop_requested = False
+
+
+class FakeEmulatorLauncher:
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        wait_for_cancel: bool = False,
+    ) -> None:
+        self.error = error
+        self.wait_for_cancel = wait_for_cancel
+        self.ready = False
+        self.thread_name = ""
+        self.waiting = threading.Event()
+        self.cancelled = threading.Event()
+
+    def ensure_ready(self, *, cancel_event, on_progress) -> EmulatorInfo:
+        self.thread_name = threading.current_thread().name
+        for stage in (
+            EmulatorStage.CHECKING,
+            EmulatorStage.LAUNCHING,
+            EmulatorStage.WAITING,
+        ):
+            on_progress(stage)
+        if self.wait_for_cancel:
+            self.waiting.set()
+            while not cancel_event.wait(0.01):
+                pass
+            self.cancelled.set()
+            raise EmulatorCancelled("已取消等待 MuMu 启动。")
+        if self.error is not None:
+            raise self.error
+        self.ready = True
+        return EmulatorInfo(
+            is_process_started=True,
+            is_android_started=True,
+            adb_host="127.0.0.1",
+            adb_port=16484,
+        )
 
 
 def _wait_until(predicate, timeout: float = 4.0) -> bool:
@@ -295,3 +342,211 @@ def test_service_safety_budget_writes_telemetry_and_diagnostic_snapshot(
     diagnostics = list((paths.logs_dir / "diagnostics").glob("*_safety_stop*"))
     assert len(diagnostics) == 1
     assert (diagnostics[0] / "metadata.json").is_file()
+
+
+def test_service_reports_emulator_progress_before_connecting_backend(
+    tmp_path: Path, game, default_config
+) -> None:
+    config = fast_config(default_config)
+    backend = ScriptedBackend([game.frame(marker="inside")])
+    launcher = FakeEmulatorLauncher()
+    backend_attempts = 0
+    states: list[tuple[ServiceState, str]] = []
+
+    def backend_factory() -> ScriptedBackend:
+        nonlocal backend_attempts
+        backend_attempts += 1
+        assert launcher.ready
+        return backend
+
+    service = FishingService(
+        make_paths(tmp_path),
+        backend_factory,
+        config,
+        ServiceCallbacks(on_state=lambda state, message: states.append((state, message))),
+        emulator_launcher_factory=lambda: launcher,
+    )
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+    finally:
+        service.shutdown()
+
+    assert backend_attempts == 1
+    assert backend.connected is False
+    assert launcher.thread_name != threading.current_thread().name
+    assert states == [
+        (ServiceState.CONNECTING, "正在检查 MuMu 运行状态…"),
+        (ServiceState.CONNECTING, "正在启动 MuMu 实例…"),
+        (ServiceState.CONNECTING, "正在等待 MuMu 安卓与 ADB 就绪…"),
+        (ServiceState.CONNECTING, "正在连接 MuMu / ADB…"),
+        (ServiceState.READY, "设备已连接，可开始自动钓鱼。"),
+        (ServiceState.DISCONNECTED, "未连接。"),
+    ]
+
+
+def test_service_warns_and_continues_when_emulator_is_unavailable(
+    tmp_path: Path, game, default_config
+) -> None:
+    config = fast_config(default_config)
+    backend = ScriptedBackend([game.frame(marker="inside")])
+    backend_attempts = 0
+    logs: list[tuple[str, str]] = []
+
+    def backend_factory() -> ScriptedBackend:
+        nonlocal backend_attempts
+        backend_attempts += 1
+        return backend
+
+    def missing_factory() -> None:
+        raise EmulatorUnavailableError("未找到 MuMu 管理器")
+
+    service = FishingService(
+        make_paths(tmp_path),
+        backend_factory,
+        config,
+        ServiceCallbacks(on_log=lambda level, message: logs.append((level, message))),
+        emulator_launcher_factory=missing_factory,
+    )
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+    finally:
+        service.shutdown()
+
+    assert backend_attempts == 1
+    assert any(
+        level == "warning" and "未找到 MuMu 管理器" in message and "直接连接" in message
+        for level, message in logs
+    )
+
+
+def test_service_warns_and_continues_when_factory_returns_no_launcher(
+    tmp_path: Path, game, default_config
+) -> None:
+    config = fast_config(default_config)
+    backend = ScriptedBackend([game.frame(marker="inside")])
+    backend_attempts = 0
+    logs: list[tuple[str, str]] = []
+
+    def backend_factory() -> ScriptedBackend:
+        nonlocal backend_attempts
+        backend_attempts += 1
+        return backend
+
+    service = FishingService(
+        make_paths(tmp_path),
+        backend_factory,
+        config,
+        ServiceCallbacks(on_log=lambda level, message: logs.append((level, message))),
+        emulator_launcher_factory=lambda: None,
+    )
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+    finally:
+        service.shutdown()
+
+    assert backend_attempts == 1
+    assert any(
+        level == "warning" and "未找到可用的 MuMu 管理器" in message and "直接连接" in message
+        for level, message in logs
+    )
+
+
+def test_service_stops_before_adb_connect_on_emulator_start_failure(
+    tmp_path: Path, game, default_config
+) -> None:
+    config = fast_config(default_config)
+    launcher = FakeEmulatorLauncher(error=EmulatorStartError("启动 MuMu 实例 1 失败（退出码 3）。"))
+    backend_attempts = 0
+    states: list[tuple[ServiceState, str]] = []
+    logs: list[tuple[str, str]] = []
+
+    def backend_factory() -> ScriptedBackend:
+        nonlocal backend_attempts
+        backend_attempts += 1
+        return ScriptedBackend([game.frame(marker="inside")])
+
+    service = FishingService(
+        make_paths(tmp_path),
+        backend_factory,
+        config,
+        ServiceCallbacks(
+            on_state=lambda state, message: states.append((state, message)),
+            on_log=lambda level, message: logs.append((level, message)),
+        ),
+        emulator_launcher_factory=lambda: launcher,
+    )
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.ERROR)
+    finally:
+        service.shutdown()
+
+    assert backend_attempts == 0
+    assert any(
+        state is ServiceState.ERROR and "启动 MuMu 实例 1 失败" in message for state, message in states
+    )
+    assert any(level == "error" and "启动 MuMu 实例 1 失败" in message for level, message in logs)
+
+
+def test_service_reports_emulator_timeout_without_connecting(tmp_path: Path, game, default_config) -> None:
+    config = fast_config(default_config)
+    launcher = FakeEmulatorLauncher(error=EmulatorTimeoutError("等待 MuMu 安卓与 ADB 就绪超时（0.05 秒）。"))
+    backend_attempts = 0
+    states: list[tuple[ServiceState, str]] = []
+
+    def backend_factory() -> ScriptedBackend:
+        nonlocal backend_attempts
+        backend_attempts += 1
+        return ScriptedBackend([game.frame(marker="inside")])
+
+    service = FishingService(
+        make_paths(tmp_path),
+        backend_factory,
+        config,
+        ServiceCallbacks(on_state=lambda state, message: states.append((state, message))),
+        emulator_launcher_factory=lambda: launcher,
+    )
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.ERROR)
+    finally:
+        service.shutdown()
+
+    assert backend_attempts == 0
+    assert any(state is ServiceState.ERROR and "超时" in message for state, message in states)
+
+
+def test_service_shutdown_cancels_emulator_wait_without_blocking(
+    tmp_path: Path, game, default_config
+) -> None:
+    config = fast_config(default_config)
+    launcher = FakeEmulatorLauncher(wait_for_cancel=True)
+    backend_attempts = 0
+
+    def backend_factory() -> ScriptedBackend:
+        nonlocal backend_attempts
+        backend_attempts += 1
+        return ScriptedBackend([game.frame(marker="inside")])
+
+    service = FishingService(
+        make_paths(tmp_path),
+        backend_factory,
+        config,
+        emulator_launcher_factory=lambda: launcher,
+    )
+    try:
+        service.connect(config)
+        assert launcher.waiting.wait(timeout=2.0)
+        started_at = time.monotonic()
+        service.shutdown(timeout=1.0)
+        elapsed = time.monotonic() - started_at
+    finally:
+        service.shutdown()
+
+    assert elapsed < 0.5
+    assert launcher.cancelled.is_set()
+    assert backend_attempts == 0
+    assert service.state is ServiceState.DISCONNECTED

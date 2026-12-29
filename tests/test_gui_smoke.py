@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from conftest import make_paths
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QLabel
 
 from automatic_fishing.config import AppConfig
+from automatic_fishing.emulator import (
+    EmulatorCancelled,
+    EmulatorInfo,
+    EmulatorStage,
+    EmulatorUnavailableError,
+)
 from automatic_fishing.gui.main_window import MainWindow
 from automatic_fishing.models import DeviceInfo
 from automatic_fishing.service import ServiceState
@@ -38,6 +46,68 @@ class _ConnectOnlyBackend:
 
     def clear_stop(self) -> None:
         pass
+
+
+class _RecordingBackend(_ConnectOnlyBackend):
+    def __init__(self, launcher: _GatedEmulatorLauncher | None = None) -> None:
+        self.launcher = launcher
+        self.connect_started = threading.Event()
+        self.connect_thread_name = ""
+        self.launcher_ready_at_connect: bool | None = None
+
+    def connect(self, config: AppConfig) -> DeviceInfo:
+        self.connect_started.set()
+        self.connect_thread_name = threading.current_thread().name
+        if self.launcher is not None:
+            self.launcher_ready_at_connect = self.launcher.ready
+        return super().connect(config)
+
+
+class _GatedEmulatorLauncher:
+    def __init__(self) -> None:
+        self.ready = False
+        self.ensure_calls = 0
+        self.thread_names: list[str] = []
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.cancelled = threading.Event()
+
+    def ensure_ready(self, *, cancel_event, on_progress) -> EmulatorInfo:
+        self.ensure_calls += 1
+        self.thread_names.append(threading.current_thread().name)
+        for stage in (
+            EmulatorStage.CHECKING,
+            EmulatorStage.LAUNCHING,
+            EmulatorStage.WAITING,
+        ):
+            if on_progress is not None:
+                on_progress(stage)
+        self.started.set()
+        while not self.release.wait(0.01):
+            if cancel_event is not None and cancel_event.is_set():
+                self.cancelled.set()
+                raise EmulatorCancelled("已取消等待 MuMu 启动。")
+        if cancel_event is not None and cancel_event.is_set():
+            self.cancelled.set()
+            raise EmulatorCancelled("已取消等待 MuMu 启动。")
+        self.ready = True
+        return EmulatorInfo(
+            is_process_started=True,
+            is_android_started=True,
+            adb_host="127.0.0.1",
+            adb_port=16484,
+        )
+
+
+def _process_until(app: QApplication, predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(predicate())
 
 
 def _assert_device_info_renders_completely(
@@ -94,7 +164,12 @@ def test_main_window_connects_without_blocking_and_exposes_controls(tmp_path: Pa
     app = QApplication.instance() or QApplication([])
     paths = make_paths(tmp_path)
     backend = _ConnectOnlyBackend()
-    window = MainWindow(paths, AppConfig.defaults(), backend_factory=lambda: backend)
+    window = MainWindow(
+        paths,
+        AppConfig.defaults(),
+        backend_factory=lambda: backend,
+        emulator_launcher_factory=None,
+    )
     window.resize(1080, 700)
     window.show()
     app.processEvents()
@@ -232,3 +307,169 @@ def test_main_window_connects_without_blocking_and_exposes_controls(tmp_path: Pa
         assert window.rect().contains(bottom_right)
     window.close()
     app.processEvents()
+
+
+def test_connect_click_runs_injected_emulator_before_backend(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    paths = make_paths(tmp_path)
+    launcher = _GatedEmulatorLauncher()
+    backend = _RecordingBackend(launcher)
+    factory_thread_names: list[str] = []
+
+    def launcher_factory() -> _GatedEmulatorLauncher:
+        factory_thread_names.append(threading.current_thread().name)
+        return launcher
+
+    window = MainWindow(
+        paths,
+        AppConfig.defaults(),
+        backend_factory=lambda: backend,
+        emulator_launcher_factory=launcher_factory,
+    )
+    try:
+        window.show()
+        app.processEvents()
+        assert factory_thread_names == []
+
+        clicked_at = time.monotonic()
+        window.connect_button.click()
+        assert time.monotonic() - clicked_at < 0.5
+        assert launcher.started.wait(timeout=1.0)
+        assert window.service.state is ServiceState.CONNECTING
+        assert not backend.connect_started.is_set()
+
+        pulse: list[bool] = []
+        QTimer.singleShot(0, lambda: pulse.append(True))
+        assert _process_until(app, lambda: bool(pulse), timeout=1.0)
+        assert pulse == [True]
+        assert not backend.connect_started.is_set()
+
+        launcher.release.set()
+        assert _process_until(
+            app,
+            lambda: window.service.state is ServiceState.READY,
+            timeout=3.0,
+        )
+        assert factory_thread_names
+        assert factory_thread_names[0] != threading.current_thread().name
+        assert launcher.ensure_calls == 1
+        assert launcher.thread_names
+        assert launcher.thread_names[0] != threading.current_thread().name
+        assert backend.connect_started.is_set()
+        assert backend.launcher_ready_at_connect is True
+    finally:
+        launcher.release.set()
+        window.close()
+        app.processEvents()
+
+
+def test_main_window_uses_production_emulator_factory_by_default(tmp_path: Path, monkeypatch) -> None:
+    import automatic_fishing.gui.main_window as main_window_module
+
+    app = QApplication.instance() or QApplication([])
+    launcher = _GatedEmulatorLauncher()
+    launcher.release.set()
+    backend = _RecordingBackend(launcher)
+    factory_thread_names: list[str] = []
+
+    def production_factory() -> _GatedEmulatorLauncher:
+        factory_thread_names.append(threading.current_thread().name)
+        return launcher
+
+    monkeypatch.setattr(main_window_module, "default_emulator_launcher_factory", production_factory)
+    window = MainWindow(
+        make_paths(tmp_path),
+        AppConfig.defaults(),
+        backend_factory=lambda: backend,
+    )
+    try:
+        window.show()
+        app.processEvents()
+        assert factory_thread_names == []
+
+        window.connect_button.click()
+        assert _process_until(
+            app,
+            lambda: window.service.state is ServiceState.READY,
+            timeout=3.0,
+        )
+        assert factory_thread_names
+        assert factory_thread_names[0] != threading.current_thread().name
+        assert launcher.ensure_calls == 1
+        assert backend.launcher_ready_at_connect is True
+    finally:
+        launcher.release.set()
+        window.close()
+        app.processEvents()
+
+
+def test_main_window_explicit_none_disables_default_emulator_factory(tmp_path: Path, monkeypatch) -> None:
+    import automatic_fishing.gui.main_window as main_window_module
+
+    app = QApplication.instance() or QApplication([])
+    backend = _RecordingBackend()
+
+    def forbidden_factory() -> None:
+        raise AssertionError("显式 None 不应调用生产默认启动器工厂")
+
+    monkeypatch.setattr(main_window_module, "default_emulator_launcher_factory", forbidden_factory)
+    window = MainWindow(
+        make_paths(tmp_path),
+        AppConfig.defaults(),
+        backend_factory=lambda: backend,
+        emulator_launcher_factory=None,
+    )
+    try:
+        window.show()
+        app.processEvents()
+        window.connect_button.click()
+        assert _process_until(
+            app,
+            lambda: window.service.state is ServiceState.READY,
+            timeout=3.0,
+        )
+        app.processEvents()
+        assert backend.connect_started.is_set()
+        assert window.status_label.property("tone") == "ready"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_main_window_unavailable_emulator_falls_back_to_direct_connection(
+    tmp_path: Path,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    backend = _RecordingBackend()
+    factory_thread_names: list[str] = []
+
+    def unavailable_factory() -> None:
+        factory_thread_names.append(threading.current_thread().name)
+        raise EmulatorUnavailableError("未找到 MuMu 管理器")
+
+    window = MainWindow(
+        make_paths(tmp_path),
+        AppConfig.defaults(),
+        backend_factory=lambda: backend,
+        emulator_launcher_factory=unavailable_factory,
+    )
+    try:
+        window.show()
+        app.processEvents()
+        window.connect_button.click()
+        assert _process_until(
+            app,
+            lambda: window.service.state is ServiceState.READY,
+            timeout=3.0,
+        )
+        app.processEvents()
+        assert factory_thread_names
+        assert factory_thread_names[0] != threading.current_thread().name
+        assert backend.connect_started.is_set()
+        assert backend.launcher_ready_at_connect is None
+        log_text = window.log_view.toPlainText()
+        assert "未找到 MuMu 管理器" in log_text
+        assert "继续原有直接连接" in log_text
+    finally:
+        window.close()
+        app.processEvents()

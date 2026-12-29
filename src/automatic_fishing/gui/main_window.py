@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Callable
 from math import ceil
 
 import numpy as np
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from ..backend import BackendFactory
 from ..config import AppConfig, ConfigError
+from ..emulator import EmulatorLauncher, default_emulator_launcher_factory
 from ..hotkeys import GlobalHotkeys, hotkey_id_from_native_message
 from ..maa_backend import MaaFrameworkBackend
 from ..models import DeviceInfo, FramePacket, RuntimeStats, TemplateSummary
@@ -43,6 +45,13 @@ from ..single_instance import SingleInstance
 _STATUS_BADGE_MIN_WIDTH = 120
 _STATUS_BADGE_MAX_WIDTH = 410
 _STATUS_BADGE_HORIZONTAL_CHROME = 24
+
+
+class _UnsetEmulatorLauncherFactory:
+    pass
+
+
+_EMULATOR_LAUNCHER_FACTORY_UNSET = _UnsetEmulatorLauncherFactory()
 
 _STYLE = """
 QMainWindow, QWidget#root {
@@ -479,6 +488,9 @@ class MainWindow(QMainWindow):
         backend_factory: BackendFactory | None = None,
         startup_warning: str | None = None,
         auto_run: bool = False,
+        emulator_launcher_factory: (
+            Callable[[], EmulatorLauncher | None] | _UnsetEmulatorLauncherFactory | None
+        ) = _EMULATOR_LAUNCHER_FACTORY_UNSET,
     ) -> None:
         super().__init__()
         self.paths = paths
@@ -497,6 +509,11 @@ class MainWindow(QMainWindow):
         self._connect_bridge()
 
         factory = backend_factory or (lambda: MaaFrameworkBackend(self.paths))
+        resolved_emulator_factory = (
+            default_emulator_launcher_factory
+            if emulator_launcher_factory is _EMULATOR_LAUNCHER_FACTORY_UNSET
+            else emulator_launcher_factory
+        )
         callbacks = ServiceCallbacks(
             on_state=lambda state, message: self.bridge.state_changed.emit(state, message),
             on_device=lambda info: self.bridge.device_connected.emit(info),
@@ -510,6 +527,7 @@ class MainWindow(QMainWindow):
             factory,
             self.config,
             callbacks,
+            emulator_launcher_factory=resolved_emulator_factory,
         )
         self._on_state(ServiceState.DISCONNECTED, "未连接。")
         self._append_log("info", f"配置文件：{self.paths.config_file}")

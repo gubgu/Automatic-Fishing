@@ -14,6 +14,14 @@ from typing import Any
 from . import __version__
 from .backend import BackendCancelled, BackendError, BackendFactory
 from .config import AppConfig
+from .emulator import (
+    EmulatorCancelled,
+    EmulatorLauncher,
+    EmulatorStage,
+    EmulatorStartError,
+    EmulatorTimeoutError,
+    EmulatorUnavailableError,
+)
 from .models import (
     DeviceInfo,
     FishingPhase,
@@ -41,6 +49,12 @@ from .vision import (
 from .vision.visualize import annotate_frame
 
 logger = logging.getLogger(__name__)
+
+_EMULATOR_STAGE_MESSAGES = {
+    EmulatorStage.CHECKING: "正在检查 MuMu 运行状态…",
+    EmulatorStage.LAUNCHING: "正在启动 MuMu 实例…",
+    EmulatorStage.WAITING: "正在等待 MuMu 安卓与 ADB 就绪…",
+}
 
 
 class ServiceState(StrEnum):
@@ -76,11 +90,13 @@ class FishingService:
         backend_factory: BackendFactory,
         config: AppConfig,
         callbacks: ServiceCallbacks | None = None,
+        emulator_launcher_factory: Callable[[], EmulatorLauncher | None] | None = None,
     ) -> None:
         self.paths = paths
         self._backend_factory = backend_factory
         self._config = config
         self.callbacks = callbacks or ServiceCallbacks()
+        self._emulator_launcher_factory = emulator_launcher_factory
         self._backend: Any = None
         self._detector: FishVisionDetector | None = None
         self._classifier: TemplateOutcomeClassifier | None = None
@@ -100,6 +116,7 @@ class FishingService:
         self._shutdown_event = threading.Event()
         self._state_lock = threading.RLock()
         self._state = ServiceState.DISCONNECTED
+        self._connect_cancel_event: threading.Event | None = None
         self._worker = threading.Thread(
             target=self._command_loop,
             name="fishing-service",
@@ -118,7 +135,13 @@ class FishingService:
 
     def connect(self, config: AppConfig) -> None:
         self.configure(config)
-        self._commands.put(("connect", None))
+        cancel_event = threading.Event()
+        with self._state_lock:
+            previous = self._connect_cancel_event
+            self._connect_cancel_event = cancel_event
+        if previous is not None:
+            previous.set()
+        self._commands.put(("connect", cancel_event))
 
     def start(self) -> None:
         self._commands.put(("start", None))
@@ -144,6 +167,7 @@ class FishingService:
 
     def disconnect(self) -> None:
         self.stop()
+        self._cancel_connect_wait()
         self._commands.put(("disconnect", None))
 
     def reset_stats(self) -> None:
@@ -151,6 +175,7 @@ class FishingService:
 
     def shutdown(self, timeout: float = 8.0) -> None:
         self.stop()
+        self._cancel_connect_wait()
         self._commands.put(("shutdown", None))
         self._worker.join(timeout=timeout)
         if self._worker.is_alive():
@@ -158,10 +183,10 @@ class FishingService:
 
     def _command_loop(self) -> None:
         while not self._shutdown_event.is_set():
-            command, _payload = self._commands.get()
+            command, payload = self._commands.get()
             try:
                 if command == "connect":
-                    self._handle_connect()
+                    self._handle_connect(payload)
                 elif command == "start":
                     self._run_loop()
                 elif command == "disconnect":
@@ -175,9 +200,13 @@ class FishingService:
                 logger.exception("后台命令 %s 处理失败", command)
                 self._emit_log("error", f"后台命令失败：{command}，详见日志文件。")
 
-    def _handle_connect(self) -> None:
+    def _handle_connect(self, cancel_event: threading.Event | None = None) -> None:
         if self._backend is not None:
             self._handle_disconnect()
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if self._emulator_launcher_factory is not None and not self._prepare_emulator(cancel_event):
+            return
         self._emit_state(ServiceState.CONNECTING, "正在连接 MuMu / ADB…")
         backend = self._backend_factory()
         try:
@@ -202,6 +231,74 @@ class FishingService:
             ),
         )
         self._emit_state(ServiceState.READY, "设备已连接，可开始自动钓鱼。")
+
+    def _prepare_emulator(self, cancel_event: threading.Event | None) -> bool:
+        factory = self._emulator_launcher_factory
+        if factory is None:
+            return True
+
+        last_message = _EMULATOR_STAGE_MESSAGES[EmulatorStage.CHECKING]
+        self._emit_state(ServiceState.CONNECTING, last_message)
+
+        def on_progress(stage: EmulatorStage) -> None:
+            nonlocal last_message
+            message = _EMULATOR_STAGE_MESSAGES.get(stage)
+            if message is not None and message != last_message:
+                last_message = message
+                self._emit_state(ServiceState.CONNECTING, message)
+
+        try:
+            launcher = factory()
+        except EmulatorUnavailableError as exc:
+            self._warn_emulator_unavailable(exc)
+            return True
+        except EmulatorCancelled:
+            return False
+        except Exception as exc:
+            logger.exception("创建 MuMu 启动器失败")
+            self._emit_emulator_error(exc)
+            return False
+
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if launcher is None:
+            self._warn_emulator_unavailable()
+            return True
+
+        try:
+            launcher.ensure_ready(cancel_event=cancel_event, on_progress=on_progress)
+        except EmulatorCancelled:
+            return False
+        except EmulatorUnavailableError as exc:
+            self._warn_emulator_unavailable(exc)
+            return True
+        except (EmulatorTimeoutError, EmulatorStartError) as exc:
+            self._emit_emulator_error(exc)
+            return False
+        except Exception as exc:
+            logger.exception("MuMu 自动启动出现未预期错误")
+            self._emit_emulator_error(exc)
+            return False
+        return True
+
+    def _warn_emulator_unavailable(self, exc: Exception | None = None) -> None:
+        detail = str(exc).strip() if exc is not None else ""
+        reason = detail or "未找到可用的 MuMu 管理器"
+        if not reason.endswith(("。", ".", "！", "!")):
+            reason += "。"
+        self._emit_log("warning", f"{reason}跳过自动启动，继续原有直接连接。")
+
+    def _emit_emulator_error(self, exc: Exception) -> None:
+        detail = str(exc).strip() or "未知错误"
+        message = f"自动启动 MuMu 失败：{detail}"
+        self._emit_log("error", message)
+        self._emit_state(ServiceState.ERROR, message)
+
+    def _cancel_connect_wait(self) -> None:
+        with self._state_lock:
+            cancel_event = self._connect_cancel_event
+        if cancel_event is not None:
+            cancel_event.set()
 
     def _prepare_components(self) -> None:
         self._config.validate()
