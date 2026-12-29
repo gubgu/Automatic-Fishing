@@ -1,4 +1,4 @@
-# Automatic Fishing v0.4.0（源码版本）
+# Automatic Fishing v0.4.0
 
 Automatic Fishing 0.4.0 将已验收的 MuMu 自动启动/连接能力整理为语义化 MINOR 版本。
 本版本不修改依赖、配置结构或识别规则。
@@ -33,5 +33,9 @@ Automatic Fishing 0.4.0 将已验收的 MuMu 自动启动/连接能力整理为�
 ## 发布状态
 
 - 版本号：`0.4.0`（`pyproject.toml`、`automatic_fishing.__version__` 与 `uv.lock` 根项目一致）。
-- 当前未创建 v0.4.0 对应的 GitHub Release 或 Git 标签，也未生成或上传预构建二进制包。
+- 已正式发布 [GitHub Release v0.4.0](https://github.com/gubgu/Automatic-Fishing/releases/tag/v0.4.0)，
+  标签 `v0.4.0` 指向提交 `5ecbafb9773744930f8e198498ef3368ffed5e97`。
+- 发布资产 `Automatic-Fishing-v0.4.0-windows-x64.zip`：147,129,307 字节。
+- 发布资产 `Automatic-Fishing-v0.4.0-windows-x64.zip.sha256`：107 字节。
+- ZIP SHA-256：`48f016548ec685ada55be0df206db69a46aebae206009c951003cc8416fe7e0b`
 - 依赖版本、依赖哈希、配置 Schema 与识别规则保持不变。

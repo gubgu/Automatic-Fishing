@@ -55,9 +55,10 @@ Automatic Fishing 面向 Windows 10/11、MuMu 与 720×1280 画面。MaaFramewor
 ## 下载与状态
 
 - 最新版本与预构建包：[GitHub Releases](https://github.com/gubgu/Automatic-Fishing/releases)
-- 当前源码版本：**0.4.0**，要求 Windows 10/11、Python 3.11、uv、MuMu ADB。
-- 0.4.0 为源码版本升级，整理 MuMu 实例 1 自动启动/激活与连接能力；尚未创建对应
-  GitHub Release、Git 标签或预构建二进制包，详见 [v0.4.0 源码发布说明](docs/RELEASE_NOTES_v0.4.0.md)。
+- 当前版本：**0.4.0**，要求 Windows 10/11、Python 3.11、uv、MuMu ADB。
+- 0.4.0 已正式发布，整理 MuMu 实例 1 自动启动/激活与连接能力；包含
+  [GitHub Release v0.4.0](https://github.com/gubgu/Automatic-Fishing/releases/tag/v0.4.0)、
+  Windows x64 ZIP 与 SHA-256 校验文件，详见 [v0.4.0 发布说明](docs/RELEASE_NOTES_v0.4.0.md)。
 - 0.3.0 为历史源码版本升级，新增浅色 MAA 风格界面与扩展 GUI 回归验证，详见
   [v0.3.0 源码发布说明](docs/RELEASE_NOTES_v0.3.0.md)。
 - 默认 `vision.calibrated=false`，首次使用只观察；必须确认识别预览后才允许自动点击。
