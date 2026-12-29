@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+logs/
+debug/
+samples/captures/
+*.bak
+config/maa_option.json
+
+# Virtual environments
+.venv

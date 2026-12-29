@@ -1,0 +1,16 @@
+{
+  "AutoFishTick": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "AutoFishTick",
+    "pre_delay": 0,
+    "post_delay": 0,
+    "pre_wait_freezes": 0,
+    "post_wait_freezes": 0
+  },
+  "OCRProbe": {
+    "recognition": "OCR",
+    "model": "ppocr_v4_zh_cn",
+    "threshold": 0.35
+  }
+}

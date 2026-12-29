@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-test-build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      - name: Validate config schema
+        run: uv run python scripts/validate_config.py
+      - name: Release consistency checks
+        run: uv run python scripts/release_check.py
+      - name: Lint and format
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Automated tests with coverage
+        run: uv run pytest --cov=automatic_fishing --cov-report=term-missing -q
+      - name: Build packaged application
+        shell: cmd
+        run: build.bat
+      - name: Upload onedir artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutomaticFishing-windows-x64
+          path: dist/AutomaticFishing
+          retention-days: 7
+          if-no-files-found: error

@@ -1,0 +1,22 @@
+name: 功能建议
+description: 建议识别、控制、GUI、诊断或发布改进
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: 风险与验证
+      description: 是否影响点击安全、配置兼容、模型许可或账号风险？

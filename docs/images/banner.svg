@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#09111e"/>
+      <stop offset=".58" stop-color="#12243b"/>
+      <stop offset="1" stop-color="#17525d"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M36 0H0V36" fill="none" stroke="#2d4e70" stroke-opacity=".22" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="accent" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#35c8ff"/>
+      <stop offset="1" stop-color="#7cf29a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="420" rx="30" fill="url(#bg)"/>
+  <rect width="1200" height="420" rx="30" fill="url(#grid)"/>
+  <circle cx="1010" cy="210" r="150" fill="#0d1421" stroke="#315f82" stroke-width="12"/>
+  <path d="M882 306c42-124 107-185 232-207" fill="none" stroke="url(#accent)" stroke-width="14" stroke-linecap="round"/>
+  <path d="M1074 112c12 64 10 130-3 198" stroke="#e7edf5" stroke-width="6" fill="none"/>
+  <path d="M1070 306c-34 7-58 19-61 38 32-2 62 0 88 8-5-19-14-35-27-46z" fill="#ff5f6d"/>
+  <circle cx="1070" cy="286" r="16" fill="#7cf29a"/>
+  <circle cx="1070" cy="286" r="7" fill="#0d1421"/>
+  <text x="72" y="148" fill="#7cf29a" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="24" font-weight="700" letter-spacing="6">MAAFRAMEWORK · OPENCV · PP-OCR · PYSIDE6</text>
+  <text x="68" y="232" fill="#ffffff" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="72" font-weight="800">Automatic Fishing</text>
+  <text x="72" y="292" fill="#b6c8da" font-family="Microsoft YaHei,Segoe UI,sans-serif" font-size="31">非官方可见界面自动化实验项目</text>
+  <rect x="72" y="330" width="250" height="48" rx="24" fill="#153a47" stroke="#3a8b7c"/>
+  <text x="197" y="362" text-anchor="middle" fill="#9ff0bf" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="19" font-weight="700">两段判定 · 安全点击 · 可诊断</text>
+</svg>

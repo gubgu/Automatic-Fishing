@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用与校准文档
+    url: https://github.com/gubgu/Automatic-Fishing/blob/main/README.md
+    about: 先阅读安装、校准、诊断、CLI 与发布说明
