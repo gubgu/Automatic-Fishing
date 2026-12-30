@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from conftest import fast_config, make_paths
 
+import automatic_fishing.service as service_module
 from automatic_fishing.backend import BackendCancelled
 from automatic_fishing.config import AppConfig
 from automatic_fishing.emulator import (
@@ -18,6 +22,7 @@ from automatic_fishing.emulator import (
     EmulatorUnavailableError,
 )
 from automatic_fishing.models import DeviceInfo, OCRReading, Rect
+from automatic_fishing.replay import analyze_session_log
 from automatic_fishing.service import (
     FishingService,
     ServiceCallbacks,
@@ -119,6 +124,113 @@ def _wait_until(predicate, timeout: float = 4.0) -> bool:
     return bool(predicate())
 
 
+def _run_telemetry_script(paths, backend, config, *, on_log=lambda *_: None):
+    def stop_after_last_frame(packet):
+        if packet.observation.frame_id == len(backend.frames):
+            service.stop()
+
+    service = FishingService(
+        paths, lambda: backend, config, ServiceCallbacks(on_packet=stop_after_last_frame, on_log=on_log)
+    )
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+        service.start()
+        assert _wait_until(
+            lambda: backend.frame_index == len(backend.frames) and service.state is ServiceState.READY
+        )
+    finally:
+        service.shutdown()
+
+    (log,) = (paths.logs_dir / "telemetry").glob("*.jsonl")
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def advance_clock(monkeypatch):
+    now_ms = 0
+
+    def advance(milliseconds):
+        nonlocal now_ms
+        now_ms += milliseconds
+
+    monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: now_ms / 1000))
+    return advance
+
+
+@pytest.mark.parametrize("click_result", [True, False, None], ids=["ok", "false", "raises"])
+def test_click_telemetry_timing_boundaries(
+    tmp_path,
+    game,
+    default_config,
+    monkeypatch,
+    advance_clock,
+    click_result,
+):
+    class TimedBackend(ScriptedBackend):
+        def screenshot(self):
+            advance_clock(7)
+            return super().screenshot()
+
+        def recognize_text(self, image, *, model, threshold):
+            advance_clock(9)
+            return ()
+
+        def click(self, x, y):
+            advance_clock(17)
+            super().click(x, y)
+            if click_result is None:
+                raise RuntimeError("脚本点击异常")
+            return click_result
+
+    detect = service_module.FishVisionDetector.detect
+    step = service_module.FishingStateMachine.step
+    emit_events = FishingService._emit_events
+    fishing_event = service_module.FishingEvent
+
+    def timed_detect(*args, **kwargs):
+        advance_clock(5)
+        return detect(*args, **kwargs)
+
+    def timed_step(*args, **kwargs):
+        advance_clock(3)
+        return step(*args, **kwargs)
+
+    def timed_emit_events(*args, **kwargs):
+        advance_clock(19)
+        return emit_events(*args, **kwargs)
+
+    def prepare_fishing_event(*args):
+        advance_clock(11)
+        return fishing_event(*args)
+
+    def on_log(level, message):
+        if message.startswith("点击调用异常"):
+            advance_clock(23)
+
+    monkeypatch.setattr(service_module.FishVisionDetector, "detect", timed_detect)
+    monkeypatch.setattr(service_module.FishingStateMachine, "step", timed_step)
+    monkeypatch.setattr(FishingService, "_emit_events", timed_emit_events)
+    monkeypatch.setattr(service_module, "FishingEvent", prepare_fishing_event)
+    backend = TimedBackend([game.frame(marker="inside")])
+    records = _run_telemetry_script(make_paths(tmp_path), backend, fast_config(default_config), on_log=on_log)
+
+    (frame,) = [row for row in records if row["kind"] == "frame"]
+    (click,) = [row for row in records if row["kind"] == "click"]
+    (event,) = [row for row in records if row["kind"] == "fishing_event"]
+    assert len(backend.clicks) == 1
+    assert frame["observation"]["timestamp"] == 0.0
+    assert event["click_timestamp"] == 0.043
+    assert frame["screenshot_ms"] == 7.0
+    assert frame["detector_ms"] == 5.0
+    assert frame["ocr_ms"] == 9.0
+    assert frame["state_step_ms"] == 3.0
+    assert frame["pre_submit_frame_age_ms"] == click["pre_submit_frame_age_ms"] == 54.0
+    assert frame["controller_round_trip_ms"] == click["controller_round_trip_ms"] == 17.0
+    assert frame["click_ok"] is click["ok"] is bool(click_result)
+    assert frame["click_ms"] == click["duration_ms"] == (51.0 if click_result is None else 28.0)
+
+
 def test_service_runs_two_rounds_and_auto_clicks_next_round(
     tmp_path: Path, template_paths: Path, game, default_config
 ) -> None:
@@ -209,10 +321,95 @@ def test_failed_controller_click_does_not_increment_stats(
         assert _wait_until(lambda: service.state is ServiceState.READY)
     finally:
         service.shutdown()
-    assert backend.clicks
+    assert len(backend.clicks) == 1
     assert stats_seen[-1].clicks == 0
     assert stats_seen[-1].success == 0
     assert stats_seen[-1].failure == 0
+
+
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_continuous_gauge_windows_are_logged_and_only_click_when_calibrated(
+    tmp_path: Path, template_paths: Path, game, default_config, calibrated: bool
+) -> None:
+    config = fast_config(default_config)
+    config.vision.calibrated = calibrated
+    config.state.marker_hit_cooldown_ms = 0
+    config.state.click_arrival_lead_ms = 0
+    inside = game.frame(marker="inside")
+    backend = ScriptedBackend(
+        [
+            inside,
+            inside,
+            game.frame(marker="prompt"),  # 黄区和按钮仍在，只有红标消失。
+            inside,
+            game.frame(marker="outside"),
+            inside,
+            inside,
+        ]
+    )
+    paths = make_paths(tmp_path, template_paths)
+    service = FishingService(paths, lambda: backend, config, ServiceCallbacks())
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+        service.start()
+        assert _wait_until(lambda: backend.frame_index > len(backend.frames))
+        service.stop()
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+    finally:
+        service.shutdown()
+
+    (log,) = (paths.logs_dir / "telemetry").glob("*.jsonl")
+    counts = analyze_session_log(log)
+    expected_clicks = 2 if calibrated else 0
+    assert counts["marker_window"] == 2
+    assert counts["marker_rearmed"] == 1
+    assert counts["click_attempts"] == counts["marker_click_reported_ok"] == expected_clicks
+    assert len(backend.clicks) == expected_clicks
+
+
+def test_service_logs_evaluation_separately_from_round_outcome(
+    tmp_path: Path,
+    template_paths: Path,
+    game,
+    default_config,
+) -> None:
+    class EvaluationBackend(ScriptedBackend):
+        def recognize_text(self, image, **kwargs):
+            if image.shape[0] < 200 and self.frame_index in (2, 3):
+                return (OCRReading("好棒！", 0.99, Rect(20, 15, 100, 35)),)
+            return ()
+
+    config = fast_config(default_config)
+    config.ocr.sample_every_n_frames = 1
+    config.state.marker_hit_cooldown_ms = 0
+    config.state.click_arrival_lead_ms = 0
+    inside = game.frame(marker="inside")
+    outside = game.frame(marker="outside")
+    inside[:180] = outside[:180] = 160
+    backend = EvaluationBackend([inside] * 5 + [outside, inside])
+    paths = make_paths(tmp_path, template_paths)
+    service = FishingService(paths, lambda: backend, config, ServiceCallbacks())
+    try:
+        service.connect(config)
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+        service.start()
+        assert _wait_until(lambda: backend.frame_index > len(backend.frames))
+        service.stop()
+        assert _wait_until(lambda: service.state is ServiceState.READY)
+    finally:
+        service.shutdown()
+
+    (log,) = (paths.logs_dir / "telemetry").glob("*.jsonl")
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    (start,) = [row for row in records if row["kind"] == "evaluation_start"]
+    (end,) = [row for row in records if row["kind"] == "evaluation_end"]
+    clicks = [row for row in records if row["kind"] == "click"]
+    assert start["evaluation"] == "好棒"
+    assert start["event_id"] == end["event_id"] == clicks[0]["event_id"]
+    assert clicks[0]["event_id"] != clicks[1]["event_id"]
+    assert any(row["kind"] == "fishing_event" and row["next_event_detected"] for row in records)
+    assert not any(row["kind"] == "round_complete" for row in records)
 
 
 class CancelledTickBackend(ScriptedBackend):
@@ -264,6 +461,101 @@ class OCRScriptedBackend(ScriptedBackend):
         self.ocr_calls += 1
         assert model == "ppocr_v4_zh_cn"
         return self._ocr_queue.pop(0) if self._ocr_queue else ()
+
+
+def test_evaluation_ocr_telemetry_and_default_passive_observation(
+    tmp_path,
+    game,
+    default_config,
+    advance_clock,
+):
+    ocr_calls = []
+
+    class EvaluationBackend(ScriptedBackend):
+        def recognize_text(self, image, *, model, threshold):
+            ocr_calls.append((self.frame_index, image.shape[:2]))
+            if self.frame_index == 6:
+                advance_clock(13)
+                raise RuntimeError("脚本 OCR 异常")
+            if image.shape[0] == 1280:
+                advance_clock(9)
+                return (OCRReading("好棒！", 0.99, Rect(253, 705, 100, 35)),)
+            advance_clock(11)
+            return (OCRReading("好棒！", 0.99, Rect(20, 15, 100, 35)),)
+
+    def on_log(level, message):
+        if message.startswith("评价 OCR 采样失败"):
+            advance_clock(31)
+
+    dark = game.frame(marker="inside")
+    bright = dark.copy()
+    bright[:180] = 160
+    backend = EvaluationBackend([bright, dark, bright, bright, bright, bright])
+    default_config.ocr.sample_every_n_frames = 2
+    records = _run_telemetry_script(make_paths(tmp_path), backend, default_config, on_log=on_log)
+
+    assert ocr_calls == [(2, (1280, 720)), (4, (125, 278)), (6, (125, 278))]
+    frames = [row for row in records if row["kind"] == "frame"]
+    assert [row["frame_id"] for row in frames] == [1, 2, 3, 4, 5, 6]
+    assert [
+        (row["evaluation_ocr_source"], row["evaluation_ocr_ms"], row["evaluation_ocr_ok"]) for row in frames
+    ] == [
+        ("none", None, None),
+        ("reused", None, None),
+        ("none", None, None),
+        ("roi", 11.0, True),
+        ("none", None, None),
+        ("roi", 13.0, False),
+    ]
+    assert [(row["ocr_sampled"], row["ocr_ms"]) for row in frames] == [
+        (False, 0.0),
+        (True, 9.0),
+        (False, 0.0),
+        (False, 0.0),
+        (False, 0.0),
+        (False, 0.0),
+    ]
+    for row in frames:
+        assert row["pre_submit_frame_age_ms"] is None
+        assert row["controller_round_trip_ms"] is None
+        assert row["click_ok"] is row["click_ms"] is None
+    assert backend.clicks == []
+    assert all(row["kind"] not in {"click", "round_complete"} for row in records)
+    (start,) = [row for row in records if row["kind"] == "evaluation_start"]
+    assert start["evaluation"] == "好棒"
+    assert start["event_id"] is None
+
+
+def test_roi_timing_is_logged_when_frame_is_not_sampled(
+    tmp_path,
+    game,
+    default_config,
+    monkeypatch,
+    advance_clock,
+):
+    config = fast_config(default_config)
+    config.ocr.sample_every_n_frames = 1
+    quiet = game.frame(gauge=False, fish_float=False)
+    quiet[:180] = 160
+    backend = OCRScriptedBackend([quiet], [])
+    recognize = backend.recognize_text
+
+    def timed_recognize(image, **kwargs):
+        assert image.shape[:2] == (125, 278)
+        advance_clock(11)
+        return recognize(image, **kwargs)
+
+    monkeypatch.setattr(backend, "recognize_text", timed_recognize)
+    records = _run_telemetry_script(make_paths(tmp_path), backend, config)
+
+    assert backend.ocr_calls == 1
+    assert backend.clicks == []
+    assert all(row["kind"] != "frame" for row in records)
+    (evaluation,) = [row for row in records if row["kind"] == "evaluation_ocr"]
+    assert evaluation["frame_id"] == 1
+    assert evaluation["evaluation_ocr_source"] == "roi"
+    assert evaluation["evaluation_ocr_ms"] == 11.0
+    assert evaluation["evaluation_ocr_ok"] is True
 
 
 def test_service_uses_maa_ocr_for_prompt_and_failure_without_templates(

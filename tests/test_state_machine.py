@@ -274,7 +274,7 @@ def test_prediction_near_yellow_edge_waits_for_safer_interior_window() -> None:
     assert machine.stats.clicks == 0
 
 
-def test_occluded_narrow_zone_reuses_recent_stable_width_for_retry() -> None:
+def test_narrowed_zone_does_not_reuse_previous_width() -> None:
     config = StateConfig(
         click_cooldown_ms=0,
         click_arrival_lead_ms=80,
@@ -293,8 +293,14 @@ def test_occluded_narrow_zone_reuses_recent_stable_width_for_retry() -> None:
         make_observation(frame_id=2, marker_center=(420, 860), zone=occluded_zone),
         1.3,
     )
-    assert retry.action is not None
-    assert retry.action.reason is ClickReason.MARKER_IN_ZONE
+    assert retry.action is None
+    moved_zone = Rect(400, 835, 110, 50)
+    moved = machine.step(
+        make_observation(frame_id=3, marker_center=(453, 860), zone=moved_zone),
+        1.6,
+    )
+    assert moved.action is not None
+    assert moved.action.reason is ClickReason.MARKER_IN_ZONE
 
 
 def test_uncalibrated_profile_only_observes_and_never_clicks() -> None:
@@ -361,8 +367,8 @@ def test_gauge_loss_returns_to_search_after_grace() -> None:
     assert second_lost.phase is FishingPhase.SEARCHING
 
 
-def test_click_failure_is_not_counted_and_can_retry_after_cooldown() -> None:
-    config = StateConfig(click_cooldown_ms=500)
+def test_click_failure_keeps_window_locked_until_exit() -> None:
+    config = StateConfig(click_arrival_lead_ms=0, marker_hit_cooldown_ms=500)
     machine = FishingStateMachine(config)
     first = machine.step(make_observation(frame_id=1), 1.0)
     assert first.action is not None
@@ -370,10 +376,10 @@ def test_click_failure_is_not_counted_and_can_retry_after_cooldown() -> None:
     event = machine.on_click_failed(first.action, 1.01)
     assert event.code == "click_failed"
     assert machine.stats.clicks == 0
-    assert machine.phase is FishingPhase.TRACKING
-    blocked = machine.step(make_observation(frame_id=2), 1.2)
-    assert blocked.action is None
-    retry = machine.step(make_observation(frame_id=3), 1.6)
+    assert machine.phase is FishingPhase.AWAITING_OUTCOME
+    assert machine.step(make_observation(frame_id=2), 1.6).action is None
+    machine.step(make_observation(frame_id=3, marker_center=(480, 760)), 1.7)
+    retry = machine.step(make_observation(frame_id=4), 1.8)
     assert retry.action is not None
 
 
@@ -573,7 +579,7 @@ def test_failure_is_counted_and_unknown_outcome_never_guessed() -> None:
     assert machine.stats.success == 0
 
 
-def test_outcome_timeout_keeps_waiting_and_retrying_while_gauge_is_visible() -> None:
+def test_outcome_timeout_keeps_same_window_locked_while_gauge_is_visible() -> None:
     config = StateConfig(
         post_click_settle_ms=0,
         outcome_timeout_ms=500,
@@ -590,12 +596,16 @@ def test_outcome_timeout_keeps_waiting_and_retrying_while_gauge_is_visible() -> 
     assert still_gauge.phase is FishingPhase.AWAITING_OUTCOME
     assert machine.stats.unknown == 0
     assert machine.stats.rounds_completed == 0
-    assert still_gauge.action is not None
-    assert machine.stats.clicks == 2
+    assert still_gauge.action is None
+    missing = make_observation(frame_id=3, marker=False, zone=None, button=False)
+    assert machine.step(missing, 1.9).phase is FishingPhase.AWAITING_OUTCOME
+    assert machine.step(make_observation(frame_id=4), 2.0).action is None
+    assert machine.stats.clicks == 1
 
 
-def test_marker_stage_allows_repeated_in_zone_hits_until_outcome() -> None:
+def test_marker_stage_rearms_only_after_clear_exit_and_allows_another_hit() -> None:
     config = StateConfig(
+        click_arrival_lead_ms=0,
         click_cooldown_ms=500,
         post_click_settle_ms=0,
         outcome_timeout_ms=3000,
@@ -615,23 +625,29 @@ def test_marker_stage_allows_repeated_in_zone_hits_until_outcome() -> None:
     )
     assert cooling.action is None
 
-    second = machine.step(
-        make_observation(frame_id=3, marker_center=(360, 760)),
-        1.6,
-    )
+    partial = make_observation(frame_id=3, marker=False)
+    assert machine.step(partial, 1.6).action is None
+    edge = make_observation(frame_id=4, marker_center=(435, 760), zone=Rect(290, 710, 100, 100))
+    assert not machine.step(edge, 1.7).events
+    held = machine.step(make_observation(frame_id=5), 1.8)
+    assert held.action is None
+    exited = machine.step(make_observation(frame_id=6, marker_center=(480, 760)), 1.9)
+    assert exited.action is None
+    assert [event.code for event in exited.events] == ["marker_rearmed"]
+    second = machine.step(make_observation(frame_id=7), 2.0)
     assert second.action is not None
     assert second.phase is FishingPhase.AWAITING_OUTCOME
     assert machine.stats.clicks == 2
 
     success = machine.step(
         make_observation(
-            frame_id=4,
+            frame_id=8,
             marker=False,
             zone=None,
             button=None,
             outcome=_success(),
         ),
-        1.7,
+        2.1,
     )
     assert success.phase is FishingPhase.AWAITING_NEXT_ROUND
     assert machine.stats.success == 1

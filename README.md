@@ -54,16 +54,17 @@ Automatic Fishing 面向 Windows 10/11、MuMu 与 720×1280 画面。MaaFramewor
 
 ## 下载与状态
 
-- 最新版本与预构建包：[GitHub Releases](https://github.com/gubgu/Automatic-Fishing/releases)
-- 当前版本：**0.4.0**，要求 Windows 10/11、Python 3.11、uv、MuMu ADB。
-- 0.4.0 已正式发布，整理 MuMu 实例 1 自动启动/激活与连接能力；包含
+- 正式版与预构建包：[GitHub Releases](https://github.com/gubgu/Automatic-Fishing/releases)
+- 当前源码版本为 **0.5.0b1**，仅计划以源码 Beta 标签 `v0.5.0b1` 发布，未经 MuMu 实机验证，
+  不提供二进制包。运行环境要求 Windows 10/11、Python 3.11、uv、MuMu ADB。
+- 现有正式版为 **v0.4.0**，整理 MuMu 实例 1 自动启动/激活与连接能力，包含
   [GitHub Release v0.4.0](https://github.com/gubgu/Automatic-Fishing/releases/tag/v0.4.0)、
   Windows x64 ZIP 与 SHA-256 校验文件，详见 [v0.4.0 发布说明](docs/RELEASE_NOTES_v0.4.0.md)。
 - 0.3.0 为历史源码版本升级，新增浅色 MAA 风格界面与扩展 GUI 回归验证，详见
   [v0.3.0 源码发布说明](docs/RELEASE_NOTES_v0.3.0.md)。
 - 默认 `vision.calibrated=false`，首次使用只观察；必须确认识别预览后才允许自动点击。
 
-> **当前验证边界**
+> **截至 v0.4.0 的验证记录**
 >
 > 项目已通过合成画面、假设备、真实 MaaFw v6.0.0 本地 API/资源包及 GUI 冒烟测试。
 > 开发过程中也对运行中的 MuMu 做了真实连接、截图、一次显式坐标点击，并被动采集了
@@ -78,8 +79,8 @@ Automatic Fishing 面向 Windows 10/11、MuMu 与 720×1280 画面。MaaFramewor
 > 同时出现 1 个“MuMu模拟器”管理器窗口和 1 个“MuMu安卓设备-1”设备窗口属于官方启动的
 > 正常组合，没有第二个管理器窗口。真实连接日志为 `127.0.0.1:7555`，首帧 `720×1280`，
 > MaaFramework v6.0.0/ADB；校准确认保持未勾选，未点击“开始”或执行游戏内点击。
-> 自动测试使用假命令执行器和假 launcher，不访问真实注册表或启动真实 MuMu；当前全量
-> 自动化测试 127 项通过。
+> 自动测试使用假命令执行器和假 launcher，不访问真实注册表或启动真实 MuMu；v0.4.0 的
+> 全量自动化测试 127 项通过。
 
 ## 已实现功能
 
@@ -320,6 +321,10 @@ uv run python -m automatic_fishing --export-schema config\config.schema.json
 - session_start / session_end、配置版本与安全预算。
 - 每次点击的原因、坐标、结果与控制器耗时。
 - 帧号、阶段、截图耗时、OCR 是否采样与耗时。
+- `marker_window` 记录通过判定的进区窗口及预测位置，`marker_rearmed` 记录离区证据。
+  未校准时记录全部帧，校准后记录判定条可见的帧及原有关键事件。
+- `evaluation_start` 和 `evaluation_end` 记录「完美」「好棒」「酷」的确认与结束观测。
+  判定点击和 `fishing_event` 共用事件编号，多个点击可能匹配时保留空编号。单次评价与最终结算分别统计。
 - round_complete：结果来自模板/OCR、成功/失败/未知及累计统计。
 - safety_stop / runtime_error 及原因。
 
@@ -351,6 +356,18 @@ uv run python scripts/replay_trace.py logs\my_motion_trace.json
 
 回放复用正式状态机，不会访问模拟器或发点击。
 
+先在 GUI 保持「已用真实截图校准（允许自动点击）」未勾选，连接设备后开始运行，并手动操作游戏。
+停止后用以下命令查看本地日志中的窗口数、重新武装次数和点击次数。也可以直接观察旧轨迹：
+
+```powershell
+uv run python scripts/replay_trace.py logs\telemetry\你的会话文件.jsonl
+uv run python scripts/replay_trace.py --observe logs\my_motion_trace.json
+```
+
+连续判定条内，每个有效进区窗口最多发送一次点击。只有完整检测到红标离开本次命中黄区和当前黄区的外缘，
+并再次通过进区判定时，才会发送下一次。冷却时间、红标暂时丢失及控制器返回失败都不会单独解锁。
+观察日志确认判断符合实际画面后，可在 GUI 勾选校准并重新开始。取消勾选即可回到被动观察。
+
 ### CLI、单实例与热键
 
 ```powershell
@@ -370,7 +387,8 @@ uv run python -m automatic_fishing --allow-multiple
 ### CI 与发布
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 Windows 上还原锁定依赖，
-执行 Schema/发布检查、ruff、覆盖率测试、PyInstaller 构建并上传 7 天工件。
+执行 Schema/发布检查、Ruff、覆盖率测试和 PyInstaller 构建。版本号完整匹配三段 ASCII 数字
+时才上传工件，保留 7 天。源码 Beta 同样运行测试与构建。
 `build.bat` 末步生成 `BUILD_MANIFEST.json`，记录版本与 exe、配置、三个 OCR 模型文件的
 SHA-256。发布/回滚步骤见 [docs/RELEASING.md](docs/RELEASING.md)，本仓库不会擅自发布
 公开 Release 或上传第三方平台。

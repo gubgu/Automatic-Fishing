@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
+import numpy as np
+
 from . import __version__
 from .backend import BackendCancelled, BackendError, BackendFactory
 from .config import AppConfig
@@ -23,6 +25,7 @@ from .emulator import (
     EmulatorUnavailableError,
 )
 from .models import (
+    ClickReason,
     DeviceInfo,
     FishingPhase,
     FramePacket,
@@ -46,6 +49,7 @@ from .vision import (
     interpret_ocr,
     ocr_outcome,
 )
+from .vision.evaluation import EvaluationTracker, FishingEvent, evaluation_label
 from .vision.visualize import annotate_frame
 
 logger = logging.getLogger(__name__)
@@ -104,6 +108,7 @@ class FishingService:
         self._frame_id = 0
         self._ocr_failure_logged = False
         self._telemetry: SessionTelemetry | None = None
+        self._evaluations: EvaluationTracker | None = None
         self._diagnostics: DiagnosticsRecorder | None = None
         self._budget: SafetyBudget | None = None
         self._pending_safety_stop: SafetyStop | None = None
@@ -353,6 +358,7 @@ class FishingService:
         self._pending_safety_stop = None
         self._budget = SafetyBudget(self._config.safety, started_at)
         self._telemetry = SessionTelemetry(self.paths.logs_dir / "telemetry")
+        self._evaluations = EvaluationTracker(self._config.state.outcome_timeout_ms / 1000)
         self._diagnostics = DiagnosticsRecorder(
             self.paths.logs_dir / "diagnostics",
             self._config.diagnostics,
@@ -446,6 +452,7 @@ class FishingService:
                 )
                 self._telemetry.close()
             self._telemetry = None
+            self._evaluations = None
             self._diagnostics = None
             self._budget = None
             self._pending_safety_stop = None
@@ -465,39 +472,70 @@ class FishingService:
         self._ocr_sampled_this_frame = False
         self._ocr_duration_ms = 0.0
         self._frame_id += 1
+        detector_started = time.monotonic()
         observation = detector.detect(
             image,
             self._frame_id,
             timestamp,
             outcome_classifier=classifier,
         )
+        detector_ms = (time.monotonic() - detector_started) * 1000.0
         observation = self._apply_ocr(backend, image, observation)
+        step_started = time.monotonic()
         decision = machine.step(observation, timestamp)
+        state_step_ms = (time.monotonic() - step_started) * 1000.0
         self._emit_events(decision.events)
 
         click_ok: bool | None = None
         click_duration_ms: float | None = None
+        pre_submit_frame_age_ms: float | None = None
+        controller_round_trip_ms: float | None = None
+        fishing_event = None
         if decision.action is not None:
             action = decision.action
             click_started = time.monotonic()
+            if (
+                action.reason is ClickReason.MARKER_IN_ZONE
+                and observation.red_marker is not None
+                and observation.yellow_zone is not None
+            ):
+                zone_rect = observation.yellow_zone.rect
+                fishing_event = FishingEvent(
+                    action.frame_id,
+                    click_started,
+                    observation.red_marker.center[0],
+                    zone_rect.x,
+                    zone_rect.x + zone_rect.w,
+                )
             try:
-                clicked = backend.click(action.x, action.y)
+                submit_started = time.monotonic()
+                try:
+                    clicked = backend.click(action.x, action.y)
+                finally:
+                    submit_finished = time.monotonic()
             except Exception as exc:
                 self._emit_log("error", f"点击调用异常：{exc}")
                 clicked = False
             click_duration_ms = (time.monotonic() - click_started) * 1000.0
+            # 帧参考时刻来自本地截图前，控制器返回也只代表本地调用结束。
+            pre_submit_frame_age_ms = round((submit_started - timestamp) * 1000.0, 2)
+            controller_round_trip_ms = round((submit_finished - submit_started) * 1000.0, 2)
             click_ok = clicked
             if self._telemetry is not None:
                 marker = observation.red_marker
                 zone = observation.yellow_zone
                 self._telemetry.event(
                     "click",
+                    frame_id=action.frame_id,
+                    event_id=None if fishing_event is None else fishing_event.event_id,
                     reason=action.reason.value,
                     target_kind=action.target_kind,
                     x=action.x,
                     y=action.y,
                     ok=clicked,
                     duration_ms=round(click_duration_ms, 2),
+                    pre_submit_frame_age_ms=pre_submit_frame_age_ms,
+                    controller_round_trip_ms=controller_round_trip_ms,
                     marker_center=None if marker is None else list(marker.center),
                     zone_rect=None if zone is None else asdict(zone.rect),
                     ocr_texts=[item.text for item in observation.ocr_readings],
@@ -514,6 +552,16 @@ class FishingService:
                     phase=machine.phase,
                     event=failed_event,
                 )
+
+        codes = {event.code for event in decision.events}
+        evaluation_source, evaluation_ms, evaluation_ok = self._track_evaluation(
+            backend, image, observation, codes, fishing_event
+        )
+        evaluation_ocr = {
+            "evaluation_ocr_source": evaluation_source,
+            "evaluation_ocr_ms": evaluation_ms,
+            "evaluation_ocr_ok": evaluation_ok,
+        }
 
         if self._budget is not None:
             stop = self._budget.record_decision(decision, timestamp)
@@ -539,9 +587,10 @@ class FishingService:
         if self._diagnostics is not None:
             self._diagnostics.append(packet)
 
-        codes = {event.code for event in decision.events}
         if self._telemetry is not None and (
-            decision.action is not None
+            not self._config.vision.calibrated
+            or observation.has_judgement_gauge
+            or decision.action is not None
             or decision.events
             or self._ocr_sampled_this_frame
             or self._frame_id % 20 == 0
@@ -551,13 +600,21 @@ class FishingService:
                 frame_id=self._frame_id,
                 phase=decision.phase.value,
                 screenshot_ms=round(self._screenshot_duration_ms, 2),
+                detector_ms=round(detector_ms, 2),
+                state_step_ms=round(state_step_ms, 2),
                 ocr_sampled=self._ocr_sampled_this_frame,
                 ocr_ms=round(self._ocr_duration_ms, 2),
                 click_ok=click_ok,
                 click_ms=None if click_duration_ms is None else round(click_duration_ms, 2),
+                pre_submit_frame_age_ms=pre_submit_frame_age_ms,
+                controller_round_trip_ms=controller_round_trip_ms,
                 observation=observation_summary(observation),
                 decision=decision_summary(decision),
+                **evaluation_ocr,
             )
+        elif self._telemetry is not None and evaluation_source == "roi":
+            # 记录已发生的 ROI 调用，同时维持原有 frame 日志采样频率。
+            self._telemetry.event("evaluation_ocr", frame_id=self._frame_id, **evaluation_ocr)
         if "outcome_detected" in codes or "outcome_unknown" in codes:
             if self._telemetry is not None:
                 self._telemetry.event(
@@ -588,6 +645,66 @@ class FishingService:
                 phase=decision.phase.value,
             )
         return packet
+
+    def _track_evaluation(
+        self, backend, image, observation, codes, fishing_event
+    ) -> tuple[str, float | None, bool | None]:
+        sample: tuple[str, float | None, bool | None] = ("none", None, None)
+        tracker = self._evaluations
+        telemetry = self._telemetry
+        if tracker is None or telemetry is None:
+            return sample
+        if "marker_window" in codes:
+            previous = tracker.new_window()
+            if previous is not None:
+                telemetry.event("fishing_event", **asdict(previous))
+        if fishing_event is not None:
+            tracker.record_click(fishing_event)
+            telemetry.event("fishing_event", **asdict(fishing_event))
+        if {"gauge_lost", "outcome_detected", "outcome_unknown"} & codes:
+            tracker.end_round()
+        if (
+            not self._config.ocr.enabled
+            or not hasattr(backend, "recognize_text")
+            or observation.frame_id % self._config.ocr.sample_every_n_frames != 0
+        ):
+            return sample
+        if observation.purple_button is None:
+            label = None
+        else:
+            # 录屏中的反馈文字固定在判定条上方，使用原图比例以支持缩放。
+            height, width = image.shape[:2]
+            top, bottom = round(height * 690 / 1280), round(height * 815 / 1280)
+            left, right = round(width * 233 / 720), round(width * 511 / 720)
+            if self._ocr_sampled_this_frame:
+                sample = ("reused", None, None)
+                readings = tuple(
+                    reading
+                    for reading in observation.ocr_readings
+                    if left <= reading.rect.center[0] < right and top <= reading.rect.center[1] < bottom
+                )
+            else:
+                crop = np.ascontiguousarray(image[top:bottom, left:right])
+                if not crop.size:
+                    return sample
+                ocr_started = time.monotonic()
+                try:
+                    readings = backend.recognize_text(
+                        crop, model=self._config.ocr.model, threshold=self._config.ocr.threshold
+                    )
+                except Exception as exc:
+                    ocr_ms = round((time.monotonic() - ocr_started) * 1000.0, 2)
+                    if not self._ocr_failure_logged:
+                        self._ocr_failure_logged = True
+                        self._emit_log("warning", f"评价 OCR 采样失败：{exc}")
+                    return "roi", ocr_ms, False
+                sample = ("roi", round((time.monotonic() - ocr_started) * 1000.0, 2), True)
+            label = evaluation_label(readings)
+        for kind, detail in tracker.sample(label, observation.timestamp):
+            telemetry.event(kind, frame_id=observation.frame_id, **detail)
+            if kind == "evaluation_start" and tracker.linked is not None:
+                telemetry.event("fishing_event", **asdict(tracker.linked))
+        return sample
 
     def _apply_ocr(self, backend, image, observation):
         """仅在文字状态相关帧采样官方 PP-OCR，并用结果增强/兜底模板分类。"""

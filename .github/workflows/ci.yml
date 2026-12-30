@@ -24,6 +24,21 @@ jobs:
         run: uv run python scripts/validate_config.py
       - name: Release consistency checks
         run: uv run python scripts/release_check.py
+      - name: Classify version for artifact upload
+        id: artifact_policy
+        run: |
+          @'
+          import os
+          import re
+          import tomllib
+
+          with open("pyproject.toml", "rb") as project_file:
+              version = tomllib.load(project_file).get("project", {}).get("version")
+
+          allow_upload = isinstance(version, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version) is not None
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"allow_upload={str(allow_upload).lower()}", file=output)
+          '@ | uv run python -
       - name: Lint and format
         run: |
           uv run ruff check .
@@ -34,6 +49,7 @@ jobs:
         shell: cmd
         run: build.bat
       - name: Upload onedir artifact
+        if: ${{ steps.artifact_policy.outputs.allow_upload == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: AutomaticFishing-windows-x64

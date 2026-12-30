@@ -58,8 +58,8 @@ class FishingStateMachine:
         self._last_marker_sample: tuple[float, int] | None = None
         self._marker_velocity_x = 0.0
         self._marker_sample_count = 0
-        self._zone_width_memory = 0
-        self._zone_observed_at: float | None = None
+        self._marker_hit_zone: Rect | None = None
+        self._marker_stage_seen = False
 
     @property
     def stats(self) -> RuntimeStats:
@@ -91,8 +91,8 @@ class FishingStateMachine:
         self._last_marker_sample = None
         self._marker_velocity_x = 0.0
         self._marker_sample_count = 0
-        self._zone_width_memory = 0
-        self._zone_observed_at = None
+        self._marker_hit_zone = None
+        self._marker_stage_seen = False
 
     def step(self, observation: Observation, now: float) -> StepDecision:
         """消费一帧；`now` 是单调时钟秒数，不能使用墙上时钟。"""
@@ -114,7 +114,11 @@ class FishingStateMachine:
             else:
                 action = self._step_gauge(observation, now, events)
         elif self.phase is FishingPhase.AWAITING_OUTCOME:
-            if observation.outcome is None and observation.has_judgement_gauge:
+            if (
+                observation.outcome is None
+                and observation.has_judgement_gauge
+                and not observation.ocr.pull_prompt
+            ):
                 # 第二段需要多次命中：等待结果时只要判定条仍在，就继续捕捉后续入区窗口。
                 action = self._step_gauge(observation, now, events)
             else:
@@ -143,12 +147,6 @@ class FishingStateMachine:
             self.phase = FishingPhase.TRACKING
             self._prompt_clicked = False
             self._next_click_allowed_at = now + self._seconds(self.config.click_cooldown_ms)
-        elif action.reason is ClickReason.MARKER_IN_ZONE:
-            self.phase = FishingPhase.TRACKING
-            self._in_zone_streak = 0
-            self._settle_until = 0.0
-            self._outcome_deadline = 0.0
-            self._next_marker_click_allowed_at = now + self._seconds(self.config.marker_hit_cooldown_ms)
         elif action.reason is ClickReason.NEXT_ROUND:
             self._stats = replace(
                 self._stats,
@@ -160,6 +158,7 @@ class FishingStateMachine:
             if action.target_kind == "dismiss_button" or action.y > 1090:
                 self._intermediate_click_pending = False
                 self._intermediate_click_center = None
+        # 判定点击返回失败时仍保留窗口锁。控制器可能已经把输入发给设备。
         return StateEvent(
             code="click_failed",
             message=f"点击失败：{action.reason.value}，不会计入成功点击。",
@@ -235,9 +234,11 @@ class FishingStateMachine:
             self._start_click_center = None
             self._start_click_last_at = 0.0
 
-        prompt_visible = obs.ocr.pull_prompt or (obs.red_marker is None and obs.yellow_zone is not None)
         marker_stage = not obs.ocr.pull_prompt and (
             obs.red_marker is not None and obs.yellow_zone is not None
+        )
+        prompt_visible = not self._marker_stage_seen and (
+            obs.ocr.pull_prompt or (obs.red_marker is None and obs.yellow_zone is not None)
         )
         if not prompt_visible and not marker_stage:
             self._in_zone_streak = 0
@@ -246,11 +247,15 @@ class FishingStateMachine:
             self._marker_velocity_x = 0.0
             self._marker_sample_count = 0
             if self.phase is FishingPhase.TRACKING:
-                self._missing_gauge_streak += 1
+                if obs.red_marker is not None or obs.yellow_zone is not None or obs.ocr.pull_prompt:
+                    self._missing_gauge_streak = 0
+                else:
+                    self._missing_gauge_streak += 1
                 if self._missing_gauge_streak >= self.config.scene_loss_grace_frames:
                     self.phase = FishingPhase.SEARCHING
                     self._missing_gauge_streak = 0
                     self._prompt_clicked = False
+                    self._marker_stage_seen = False
                     events.append(StateEvent("gauge_lost", "判定区域已消失，返回搜索状态。"))
             return None
 
@@ -258,6 +263,7 @@ class FishingStateMachine:
         if self.phase is FishingPhase.SEARCHING:
             self.phase = FishingPhase.TRACKING
             self._prompt_clicked = False
+            self._marker_hit_zone = None
             # 新判定周期重置第二段连击冷却，避免上一轮时间影响本次首次有效窗口。
             self._next_marker_click_allowed_at = 0.0
             events.append(
@@ -272,8 +278,6 @@ class FishingStateMachine:
             self._last_marker_sample = None
             self._marker_velocity_x = 0.0
             self._marker_sample_count = 0
-            self._zone_width_memory = 0
-            self._zone_observed_at = None
             if self._prompt_clicked:
                 return None
             if now < self._next_click_allowed_at:
@@ -339,6 +343,7 @@ class FishingStateMachine:
 
         assert obs.red_marker is not None
         assert obs.yellow_zone is not None
+        self._marker_stage_seen = True
         marker_x, marker_y = obs.red_marker.center
         if self._last_marker_sample is None:
             self._marker_velocity_x = 0.0
@@ -352,32 +357,22 @@ class FishingStateMachine:
                     -velocity_limit,
                     min(velocity_limit, (marker_x - last_x) / dt),
                 )
-                if self._marker_sample_count == 1:
+                if self._marker_sample_count == 1 or raw_velocity * self._marker_velocity_x < 0:
                     self._marker_velocity_x = raw_velocity
                 else:
                     alpha = self.config.velocity_ewma_alpha
                     self._marker_velocity_x = alpha * raw_velocity + (1.0 - alpha) * self._marker_velocity_x
                 self._marker_sample_count += 1
-            elif dt > 1.0:
+            else:
                 self._marker_velocity_x = 0.0
                 self._marker_sample_count = 1
         self._last_marker_sample = (now, marker_x)
         lead_seconds = self._seconds(self.config.click_arrival_lead_ms)
-        detected_zone = obs.yellow_zone.rect
-        if (
-            self._zone_observed_at is None
-            or now - self._zone_observed_at > 2.0
-            or detected_zone.w >= self._zone_width_memory
-        ):
-            self._zone_width_memory = detected_zone.w
-        self._zone_observed_at = now
-        # 标记/水花遮挡常让黄区只剩一段窄框；沿当前左边界恢复该判定条的最大稳定宽度。
-        zone_rect = Rect(
-            detected_zone.x,
-            detected_zone.y,
-            max(detected_zone.w, self._zone_width_memory),
-            detected_zone.h,
-        )
+        # 同一条内黄区可以移动和缩窄，预测始终使用当前帧边界。
+        zone_rect = obs.yellow_zone.rect
+        self._observe_marker_exit(obs.red_marker.rect, zone_rect, events)
+        if self._marker_hit_zone is not None:
+            return None
         if self._marker_sample_count < 2:
             # 尚无速度样本时也必须处于黄区内部安全边界。
             predicted_x = marker_x
@@ -436,6 +431,7 @@ class FishingStateMachine:
                 self._blocked_event_emitted = True
             return None
 
+        self._record_marker_window(zone_rect, marker_x, predicted_x, now, events)
         if not self.allow_click:
             if not self._blocked_event_emitted:
                 events.append(
@@ -464,8 +460,6 @@ class FishingStateMachine:
         self._outcome_deadline = now + self._seconds(
             self.config.post_click_settle_ms + self.config.outcome_timeout_ms
         )
-        self._next_marker_click_allowed_at = now + self._seconds(self.config.marker_hit_cooldown_ms)
-        self._in_zone_streak = 0
         events.append(
             StateEvent(
                 "click_marker_in_zone",
@@ -478,12 +472,57 @@ class FishingStateMachine:
         )
         return action
 
+    def _observe_marker_exit(self, marker: Rect, zone: Rect, events: list[StateEvent]) -> None:
+        hit_zone = self._marker_hit_zone
+        if hit_zone is None:
+            return
+        # 使用命中时和当前黄区的外缘。遮挡造成的黄区缩窄不能视为红标离区。
+        margin = max(self.config.marker_safe_margin_px, self.zone_tolerance_px)
+        left = min(hit_zone.x, zone.x) - margin
+        right = max(hit_zone.x + hit_zone.w, zone.x + zone.w) + margin
+        marker_x, marker_y = marker.center
+        if not zone.y - self.zone_tolerance_px <= marker_y <= zone.y + zone.h + self.zone_tolerance_px:
+            return
+        if marker.x + marker.w < left or marker.x > right:
+            self._marker_hit_zone = None
+            self._in_zone_streak = 0
+            events.append(
+                StateEvent(
+                    "marker_rearmed",
+                    f"红标完整离开黄区（红标 x={marker_x}，离区边界 {left}～{right}），等待下一次进区。",
+                )
+            )
+
+    def _record_marker_window(
+        self, zone: Rect, marker_x: int, predicted_x: int, now: float, events: list[StateEvent]
+    ) -> None:
+        self._marker_hit_zone = zone
+        self._next_marker_click_allowed_at = now + self._seconds(self.config.marker_hit_cooldown_ms)
+        self._in_zone_streak = 0
+        events.append(
+            StateEvent(
+                "marker_window",
+                f"识别到判定窗口（红标 x={marker_x}，预测 x={predicted_x}，"
+                f"速度 {self._marker_velocity_x:.0f}px/s）。",
+            )
+        )
+
     def _step_outcome(
         self,
         obs: Observation,
         now: float,
         events: list[StateEvent],
     ) -> None:
+        if not obs.has_judgement_gauge or obs.ocr.pull_prompt:
+            self._in_zone_streak = 0
+            self._last_marker_sample = None
+            self._marker_velocity_x = 0.0
+            self._marker_sample_count = 0
+        gauge_visible = obs.red_marker is not None or obs.yellow_zone is not None or obs.ocr.pull_prompt
+        if gauge_visible:
+            self._missing_gauge_streak = 0
+        else:
+            self._missing_gauge_streak += 1
         if now < self._settle_until:
             return
         outcome = obs.outcome
@@ -514,16 +553,10 @@ class FishingStateMachine:
                 events.append(StateEvent("awaiting_next_round", "等待结果画面稳定并识别下一轮按钮。"))
             return
 
-        gauge_visible = (
-            (obs.red_marker is not None and obs.yellow_zone is not None)
-            or (obs.yellow_zone is not None and obs.purple_button is not None)
-        ) or obs.ocr.pull_prompt
-        if now >= self._outcome_deadline and gauge_visible:
-            # 点击已提交但判定动画仍在继续：继续等 OCR/模板结果，禁止重新进入搜索后重复点击。
-            self._outcome_deadline = now + self._seconds(self.config.outcome_timeout_ms)
-            return
-
-        if now >= self._outcome_deadline:
+        if (
+            now >= self._outcome_deadline
+            and self._missing_gauge_streak >= self.config.next_scene_confirm_frames
+        ):
             self._stats = replace(
                 self._stats,
                 unknown=self._stats.unknown + 1,
@@ -544,6 +577,7 @@ class FishingStateMachine:
                 self._in_zone_streak = 0
                 self._missing_gauge_streak = 0
                 self._prompt_clicked = False
+                self._marker_stage_seen = False
 
     def _step_next_round(
         self,
@@ -635,6 +669,7 @@ class FishingStateMachine:
         else:
             self.phase = FishingPhase.SEARCHING
             self._prompt_clicked = False
+            self._marker_stage_seen = False
             self._in_zone_streak = 0
             self._missing_gauge_streak = 0
         self._in_zone_streak = 0
